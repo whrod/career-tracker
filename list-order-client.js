@@ -159,6 +159,12 @@ const todosBeforeOrdering=todos;
 todos=function(){todosBeforeOrdering();decorateOrder('todos');};
 function selectOrderedHash(){
  const target=location.hash.slice(1);
+ if(target==='closed-candidates'){
+  candidateFilter='closed';
+  document.querySelector('[data-tab="candidates"]').click();
+  candidates();
+  return;
+ }
  if(['applications','candidates','activity'].includes(target))document.querySelector('[data-tab="'+target+'"]').click();
 }
 window.addEventListener('hashchange',selectOrderedHash);

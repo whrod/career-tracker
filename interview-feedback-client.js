@@ -33,6 +33,8 @@
  let reportsVersion = 0;
  let accessRequest;
  let dataRequest;
+ let expiryTimer;
+ let sessionExpiresAt = 0;
  let unlocked = false;
  let locking = false;
  let analysisRunning = false;
@@ -93,6 +95,8 @@
 
  function clearWorkspace() {
   dataRequest?.abort();
+  clearTimeout(expiryTimer);
+  sessionExpiresAt = 0;
   unlocked = false;
   analysisRunning = false;
   workspace.hidden = true;
@@ -128,9 +132,13 @@
   return {version: ++accessVersion, signal: accessRequest.signal};
  }
 
- function openWorkspace() {
+ function openWorkspace({expiresInMs}) {
   dataRequest = new AbortController();
   unlocked = true;
+  if (Number.isFinite(expiresInMs) && expiresInMs >= 0) {
+   sessionExpiresAt = Date.now() + expiresInMs;
+   expiryTimer = setTimeout(sessionExpired, expiresInMs);
+  }
   gate.hidden = true;
   workspace.hidden = false;
   lockButton.hidden = false;
@@ -155,7 +163,7 @@
    } else if (!result.configured) {
     showGate('면접 피드백 잠금 설정을 사용할 수 없습니다.', {retryAction: checkSession, error: true});
    } else if (result.unlocked) {
-    openWorkspace();
+    openWorkspace(result);
    } else {
     showGate('비밀번호를 입력하면 녹음과 피드백을 열 수 있습니다.', {unlock: true});
    }
@@ -174,7 +182,7 @@
    const result = await request('unlock', {body: {password: password.value}, signal});
    if (version !== accessVersion) return;
    if (!result.unlocked) throw new Error('잠금을 해제하지 못했습니다. 다시 시도해 주세요.');
-   openWorkspace();
+   openWorkspace(result);
    lockButton.focus();
   } catch (error) {
    if (version === accessVersion) {
@@ -290,8 +298,106 @@
    ${feedback.limitations ? `<p class="muted feedback-text">${esc(feedback.limitations)}</p>` : ''}`;
  }
 
+ function transcriptTime(seconds) {
+  if (!Number.isFinite(seconds) || seconds < 0) return '';
+  const total = Math.floor(seconds);
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor(total / 60) % 60;
+  return [hours || null, String(minutes).padStart(2, '0'), String(total % 60).padStart(2, '0')]
+   .filter(part => part !== null).join(':');
+ }
+
+ function transcriptLabel(segment) {
+  const start = transcriptTime(segment.start);
+  const end = transcriptTime(segment.end);
+  return end && start && end !== start ? `${start}–${end}` : start || end;
+ }
+
+ function transcriptDetails(report) {
+  return `<details class="feedback-transcript" ${report.hasTranscript ? 'data-saved-transcript' : ''}>
+   <summary>전체 음성 텍스트</summary>
+   ${report.hasTranscript ? `<div class="feedback-actions">
+    <button type="button" class="btn" data-copy-transcript hidden>전체 텍스트 복사</button>
+    <button type="button" class="btn" data-retry-transcript hidden>다시 불러오기</button>
+    <p class="muted" data-transcript-status role="status" aria-live="polite" hidden></p>
+   </div>
+   <p class="muted feedback-text" data-transcript-note hidden></p>
+   <ol class="feedback-transcript-body" aria-label="면접 전사문"></ol>`
+   : '<p class="muted">저장된 전체 음성 텍스트가 없습니다.</p>'}
+   </details>`;
+ }
+
+ function bindTranscript(detail) {
+  const reportId = detail.closest('[data-feedback-report]').dataset.feedbackReport;
+  const body = detail.querySelector('.feedback-transcript-body');
+  const note = detail.querySelector('[data-transcript-note]');
+  const message = detail.querySelector('[data-transcript-status]');
+  const copy = detail.querySelector('[data-copy-transcript]');
+  const retry = detail.querySelector('[data-retry-transcript]');
+  let loading = false;
+  let finished = false;
+
+  async function load() {
+   if (!detail.open || !unlocked || loading || finished) return;
+   const version = accessVersion;
+   loading = true;
+   retry.hidden = true;
+   status(message, '전체 음성 텍스트를 불러오는 중입니다.');
+   try {
+    const {transcript} = await request('reports/' + encodeURIComponent(reportId) + '/transcript', {signal: dataRequest.signal});
+    if (version !== accessVersion || !detail.isConnected) return;
+    const segments = Array.isArray(transcript?.segments) ? transcript.segments : [];
+    if (!segments.length) {
+     status(message, '저장된 전체 음성 텍스트가 없습니다.');
+     finished = true;
+     return;
+    }
+    body.innerHTML = segments.map(segment => {
+     const time = transcriptLabel(segment);
+     return `<li><div class="feedback-transcript-meta">
+      ${time ? `<span class="badge feedback-transcript-time">${esc(time)}</span>` : ''}
+      ${segment.speaker ? `<strong>${esc(segment.speaker)}</strong>` : ''}
+      </div>${lines(segment.text)}</li>`;
+    }).join('');
+    status(note, transcript.note || '');
+    status(message, '');
+    copy.hidden = false;
+    copy.onclick = async () => {
+     if (version !== accessVersion || !detail.isConnected) return;
+     const text = segments.map(segment => [transcriptLabel(segment), segment.speaker, segment.text].filter(Boolean).join(' ')).join('\n');
+     try {
+      await navigator.clipboard.writeText(text);
+      if (version === accessVersion && detail.isConnected) status(message, '전체 음성 텍스트를 복사했습니다.');
+     } catch {
+      if (version !== accessVersion || !detail.isConnected || !detail.open) return;
+      const selection = window.getSelection();
+      if (selection) {
+       const range = document.createRange();
+       range.selectNodeContents(body);
+       selection.removeAllRanges();
+       selection.addRange(range);
+      }
+      status(message, '선택된 음성 텍스트를 복사해 주세요.');
+     }
+    };
+    finished = true;
+   } catch (error) {
+    if (version !== accessVersion) return;
+    if (error.status === 401) return sessionExpired();
+    if (!detail.isConnected) return;
+    status(message, error.message, true);
+    retry.hidden = false;
+   } finally {
+    loading = false;
+   }
+  }
+
+  detail.addEventListener('toggle', load);
+  retry.addEventListener('click', load);
+ }
+
  function renderReports(preferredId) {
-  const openIds = new Set([...reportsList.querySelectorAll('details[open]')].map(element => element.dataset.feedbackReport));
+  const openIds = new Set([...reportsList.querySelectorAll('[data-feedback-report][open]')].map(element => element.dataset.feedbackReport));
   if (preferredId) openIds.add(preferredId);
   const sourceLabel = {audio: '녹음', drive: 'Drive 녹음', upload: '녹음', transcript: '전사문', manual: '직접 저장', prepared: '별도 검토'};
   reportsList.innerHTML = reports.map((report, index) => {
@@ -299,8 +405,9 @@
    const open = openIds.size ? openIds.has(report.id) : index === 0;
    return `<details class="card feedback-report" data-feedback-report="${esc(report.id)}" ${open ? 'open' : ''}>
     <summary>${esc(report.title || '면접 피드백')}${meta ? ` <span class="muted">· ${esc(meta)}</span>` : ''}</summary>
-    <div class="feedback-report-body">${renderFeedback(report.feedback)}</div></details>`;
+    <div class="feedback-report-body">${transcriptDetails(report)}${renderFeedback(report.feedback)}</div></details>`;
   }).join('');
+  reportsList.querySelectorAll('[data-saved-transcript]').forEach(bindTranscript);
   status(reportsStatus, reports.length ? '' : '저장된 면접 피드백이 없습니다.');
  }
 
@@ -464,6 +571,9 @@
  window.addEventListener('hashchange', selectTabFromUrl);
  window.addEventListener('pageshow', event => {
   if (event.persisted && unlocked) sessionExpired();
+ });
+ document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && unlocked && sessionExpiresAt && Date.now() >= sessionExpiresAt) sessionExpired();
  });
  selectTabFromUrl();
 })();

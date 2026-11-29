@@ -6,6 +6,9 @@ const interviewAttemptWindow = 15 * 60 * 1000;
 const interviewAttemptLimit = 5;
 const interviewAudioLimit = 24 * 1024 * 1024;
 const interviewTranscriptLimit = 60000;
+const interviewStoredTranscriptLimit = 250000;
+const interviewTranscriptPayloadLimit = 1024000;
+const interviewReportId = /^[a-f0-9]{64}$/;
 const interviewDriveId = /^[\w-]{8,180}$/;
 const interviewAudioFile = /\.(?:flac|mp3|mp4|mpeg|mpga|m4a|ogg|wav|webm)$/i;
 
@@ -44,6 +47,11 @@ async function interviewPrepareDb(db) {
       source TEXT NOT NULL, created_at TEXT NOT NULL, feedback TEXT, lease_until INTEGER NOT NULL DEFAULT 0,
       PRIMARY KEY (owner, id)
     )`),
+    db.prepare(`CREATE TABLE IF NOT EXISTS interview_feedback_transcripts (
+      owner TEXT NOT NULL, report_id TEXT NOT NULL, transcript TEXT NOT NULL,
+      PRIMARY KEY (owner, report_id),
+      FOREIGN KEY (owner, report_id) REFERENCES interview_feedback_reports (owner, id) ON DELETE CASCADE
+    )`),
   ]);
 }
 
@@ -53,10 +61,13 @@ async function interviewRequestSession(request, db, owner, visitor, passwordRevi
   const token = request.headers.get('Cookie')?.match(/(?:^|;\s*)__Secure-interview-feedback=([a-f0-9]{64})(?:;|$)/)?.[1];
   if (!token) return null;
   const tokenHash = await interviewHash(token);
-  const record = await db.prepare(`SELECT token_hash FROM interview_feedback_sessions
+  return db.prepare(`SELECT token_hash, expires_at FROM interview_feedback_sessions
     WHERE token_hash=? AND owner=? AND visitor=? AND password_revision=? AND expires_at>?`)
     .bind(tokenHash, owner, visitor, passwordRevision, Date.now()).first();
-  return record?.token_hash ?? null;
+}
+
+function interviewSessionExpiry(expiresAt = null) {
+  return {expiresAt, expiresInMs: expiresAt === null ? null : Math.max(0, expiresAt - Date.now())};
 }
 
 async function interviewUnlock(request, db, owner, visitor, password, passwordRevision) {
@@ -80,15 +91,16 @@ async function interviewUnlock(request, db, owner, visitor, password, passwordRe
   if (!await interviewMatches(body.password, password)) throw interviewError(401, '비밀번호를 다시 확인해 주세요.');
 
   const token = Array.from(crypto.getRandomValues(new Uint8Array(32)), byte => byte.toString(16).padStart(2, '0')).join('');
+  const expiresAt = now + interviewSessionSeconds * 1000;
   await db.batch([
     db.prepare('DELETE FROM interview_feedback_attempts WHERE owner=? AND started_at=? AND attempts=?')
       .bind(owner, attempt.started_at, attempt.attempts),
     db.prepare('DELETE FROM interview_feedback_sessions WHERE owner=? AND (expires_at<=? OR password_revision<>?)')
       .bind(owner, now, passwordRevision),
     db.prepare(`INSERT INTO interview_feedback_sessions(token_hash, owner, visitor, password_revision, expires_at)
-      VALUES (?, ?, ?, ?, ?)`).bind(await interviewHash(token), owner, visitor, passwordRevision, now + interviewSessionSeconds * 1000),
+      VALUES (?, ?, ?, ?, ?)`).bind(await interviewHash(token), owner, visitor, passwordRevision, expiresAt),
   ]);
-  return interviewJson({authenticated: true, configured: true, unlocked: true}, 200, {'Set-Cookie': interviewSessionCookie(token, interviewSessionSeconds)});
+  return interviewJson({authenticated: true, configured: true, unlocked: true, ...interviewSessionExpiry(expiresAt)}, 200, {'Set-Cookie': interviewSessionCookie(token, interviewSessionSeconds)});
 }
 
 function interviewLimitStream(stream, limit) {
@@ -166,36 +178,116 @@ function interviewRecordingId(value) {
   return value;
 }
 
+function interviewTranscriptTime(value) {
+  if (value == null) return null;
+  if (!Number.isFinite(value) || value < 0) throw interviewError(400, '전사 시각을 초 단위로 확인해 주세요.');
+  return value;
+}
+
+function interviewNormalizeTranscript(value) {
+  if (!Array.isArray(value?.segments) || !value.segments.length || value.segments.length > 12000) {
+    throw interviewError(400, '전사문 구간을 확인해 주세요.');
+  }
+  let total = 0;
+  const segments = value.segments.map(segment => {
+    const start = interviewTranscriptTime(segment?.start);
+    const end = interviewTranscriptTime(segment?.end);
+    if (end !== null && (start === null || end < start)) throw interviewError(400, '전사 구간의 시작 및 종료 시각을 확인해 주세요.');
+    const text = interviewText(segment?.text, interviewStoredTranscriptLimit);
+    total += text.length;
+    return {start, end, speaker: interviewText(segment?.speaker, 120, true), text};
+  });
+  const transcript = {segments, note: interviewText(value.note, 3000, true)};
+  if (total > interviewStoredTranscriptLimit || new TextEncoder().encode(JSON.stringify(transcript)).length > interviewTranscriptPayloadLimit) {
+    throw interviewError(413, '전사문이 저장 용량을 초과했습니다.');
+  }
+  return transcript;
+}
+
+function interviewPlainTranscript(text, note) {
+  return interviewNormalizeTranscript({segments: [{start: null, end: null, speaker: '', text}], note});
+}
+
+function interviewInputTranscript(body) {
+  return body.transcript === undefined ? interviewPlainTranscript(body.text, body.note) : interviewNormalizeTranscript(body.transcript);
+}
+
+const interviewReportFields = `r.id, r.title, r.recording_id, r.source, r.created_at, r.feedback,
+  EXISTS(SELECT 1 FROM interview_feedback_transcripts t WHERE t.owner=r.owner AND t.report_id=r.id) AS has_transcript`;
+
 function interviewReport(row) {
   return {
     id: row.id, title: row.title, recordingId: row.recording_id, source: row.source,
-    createdAt: row.created_at, feedback: JSON.parse(row.feedback),
+    createdAt: row.created_at, feedback: JSON.parse(row.feedback), hasTranscript: Boolean(row.has_transcript),
   };
 }
 
-async function interviewSaveReport(db, owner, title, recordingId, source, feedback, id) {
-  const row = await db.prepare(`INSERT INTO interview_feedback_reports(owner, id, title, recording_id, source, created_at, feedback)
+async function interviewFindReport(db, owner, id) {
+  return db.prepare(`SELECT ${interviewReportFields} FROM interview_feedback_reports r
+    WHERE r.owner=? AND r.id=? AND r.feedback IS NOT NULL`).bind(owner, id).first();
+}
+
+function interviewWriteTranscript(db, owner, id, transcript, replace = true) {
+  const onConflict = replace ? 'DO UPDATE SET transcript=excluded.transcript' : 'DO NOTHING';
+  return db.prepare(`INSERT INTO interview_feedback_transcripts(owner, report_id, transcript)
+    SELECT owner, id, ? FROM interview_feedback_reports WHERE owner=? AND id=? AND feedback IS NOT NULL
+    ON CONFLICT(owner, report_id) ${onConflict} RETURNING report_id`)
+    .bind(JSON.stringify(transcript), owner, id);
+}
+
+async function interviewSaveReport(db, owner, title, recordingId, source, feedback, id, transcript) {
+  const writeReport = db.prepare(`INSERT INTO interview_feedback_reports(owner, id, title, recording_id, source, created_at, feedback)
     VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(owner, id) DO UPDATE SET
-      title=excluded.title, created_at=excluded.created_at, feedback=excluded.feedback, lease_until=0
-    RETURNING id, title, recording_id, source, created_at, feedback`)
-    .bind(owner, id, title, recordingId, source, new Date().toISOString(), JSON.stringify(feedback)).first();
-  return interviewReport(row);
+      title=excluded.title, created_at=excluded.created_at, feedback=excluded.feedback, lease_until=0`)
+    .bind(owner, id, title, recordingId, source, new Date().toISOString(), JSON.stringify(feedback));
+  if (transcript) await db.batch([writeReport, interviewWriteTranscript(db, owner, id, transcript)]);
+  else await writeReport.run();
+  return interviewReport(await interviewFindReport(db, owner, id));
 }
 
 async function interviewGetReports(db, owner) {
-  const result = await db.prepare(`SELECT id, title, recording_id, source, created_at, feedback
-    FROM interview_feedback_reports WHERE owner=? AND feedback IS NOT NULL ORDER BY created_at DESC`).bind(owner).all();
+  const result = await db.prepare(`SELECT ${interviewReportFields}
+    FROM interview_feedback_reports r WHERE r.owner=? AND r.feedback IS NOT NULL ORDER BY r.created_at DESC`).bind(owner).all();
   return interviewJson({reports: result.results.map(interviewReport)});
 }
 
 async function interviewStorePrepared(request, db, owner, source) {
-  const body = await interviewReadJson(request, 512000);
+  const body = await interviewReadJson(request, interviewTranscriptPayloadLimit + 512000);
   const title = interviewText(body.title, 200);
   const recordingId = interviewRecordingId(body.recordingId);
   const feedback = interviewNormalizeFeedback(body.feedback);
+  const transcript = body.transcript === undefined ? null : interviewNormalizeTranscript(body.transcript);
   const id = await interviewHash(`${source}:${recordingId ?? title}`);
-  const report = await interviewSaveReport(db, owner, title, recordingId, source, feedback, id);
+  const report = await interviewSaveReport(db, owner, title, recordingId, source, feedback, id, transcript);
   return source === 'prepared' ? interviewJson({id: report.id}, 201) : interviewJson({report}, 201);
+}
+
+async function interviewGetTranscript(db, owner, id) {
+  const row = await db.prepare(`SELECT t.transcript FROM interview_feedback_reports r LEFT JOIN interview_feedback_transcripts t
+    ON t.owner=r.owner AND t.report_id=r.id WHERE r.owner=? AND r.id=? AND r.feedback IS NOT NULL`).bind(owner, id).first();
+  if (!row) throw interviewError(404, '해당 면접 피드백을 찾지 못했습니다.');
+  return interviewJson({transcript: row.transcript === null ? null : JSON.parse(row.transcript)});
+}
+
+async function interviewStoreTranscript(request, db, owner, reportId) {
+  const body = await interviewReadJson(request, interviewTranscriptPayloadLimit);
+  const transcript = interviewInputTranscript(body);
+  const importing = reportId === undefined;
+  if (importing) {
+    const recordingId = interviewRecordingId(body.recordingId);
+    if (body.reportId !== undefined && (typeof body.reportId !== 'string' || !interviewReportId.test(body.reportId))) {
+      throw interviewError(400, '면접 피드백 번호를 확인해 주세요.');
+    }
+    if (!body.reportId && !recordingId) throw interviewError(400, '면접 피드백 번호나 녹음 파일 번호를 입력해 주세요.');
+    reportId = body.reportId ?? await interviewHash(`prepared:${recordingId}`);
+    if (recordingId) {
+      const report = await interviewFindReport(db, owner, reportId);
+      if (report?.recording_id !== recordingId) throw interviewError(404, '해당 녹음의 면접 피드백을 찾지 못했습니다.');
+    }
+  }
+  const written = await interviewWriteTranscript(db, owner, reportId, transcript).first();
+  if (!written) throw interviewError(404, '해당 면접 피드백을 찾지 못했습니다.');
+  return interviewJson(importing ? {id: reportId} : {transcript}, 201);
 }
 
 function interviewDriveSettings(env, ctx) {
@@ -352,16 +444,20 @@ async function interviewTranscribe(audio, env) {
     body.set('language', 'ko');
   }
   const result = await interviewOpenAi('audio/transcriptions', env.OPENAI_API_KEY, {body});
-  const segments = Array.isArray(result.segments) ? result.segments : [];
-  const transcript = segments.length ? segments.map(segment => {
-    const position = Number.isFinite(segment.start) ? `[${interviewTime(segment.start)}] ` : '';
+  const segments = Array.isArray(result.segments) ? result.segments.filter(segment => typeof segment?.text === 'string' && segment.text.trim()) : [];
+  const note = '녹음에서 자동 전사했습니다. 발화 내용과 화자 구분은 재생해 확인할 수 있습니다.';
+  if (segments.length) return interviewNormalizeTranscript({segments, note});
+  if (typeof result.text !== 'string' || !result.text.trim()) throw interviewError(422, '녹음에서 전사할 대화를 찾지 못했습니다.');
+  return interviewPlainTranscript(result.text, note);
+}
+
+function interviewTranscriptForAnalysis(transcript) {
+  return transcript.segments.map(segment => {
+    const position = segment.start === null ? '' : `[${interviewTime(segment.start)}] `;
     const speaker = segment.speaker ? `${segment.speaker} ` : '';
-    const duration = Number.isFinite(segment.end) && Number.isFinite(segment.start) ? `(${Math.max(0, Math.round(segment.end - segment.start))}초) ` : '';
+    const duration = segment.end === null ? '' : `(${Math.round(segment.end - segment.start)}초) `;
     return position + speaker + duration + segment.text;
-  }).join('\n') : result.text;
-  if (typeof transcript !== 'string' || transcript.trim().length < 80) throw interviewError(422, '피드백에 필요한 대화가 충분히 전사되지 않았습니다.');
-  if (transcript.length > interviewTranscriptLimit) throw interviewError(413, '전사문이 너무 깁니다. 녹음을 나눠서 분석해 주세요.');
-  return transcript;
+  }).join('\n');
 }
 
 const interviewSchemaString = {type: 'string'};
@@ -434,25 +530,42 @@ async function interviewAnalyze(request, env, owner, settings) {
       : `${recording.id}:${recording.modifiedAt ?? recording.createdAt ?? ''}`;
   const id = await interviewHash(`${source}:${recordingId ?? title}:${contentHash}`);
   const db = env.DB;
-  const existing = await db.prepare(`SELECT id, title, recording_id, source, created_at, feedback
-    FROM interview_feedback_reports WHERE owner=? AND id=? AND feedback IS NOT NULL`).bind(owner, id).first();
-  if (existing) return interviewJson({report: interviewReport(existing)});
+  const existing = await interviewFindReport(db, owner, id);
+  if (existing?.has_transcript) return interviewJson({report: interviewReport(existing)});
 
   const now = Date.now();
   const leaseUntil = now + 8 * 60 * 1000;
   const acquired = await db.prepare(`INSERT INTO interview_feedback_reports(owner, id, title, recording_id, source, created_at, lease_until)
     VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(owner, id) DO UPDATE SET lease_until=excluded.lease_until
-    WHERE feedback IS NULL AND lease_until<? RETURNING id`)
+    WHERE lease_until<? AND NOT EXISTS(SELECT 1 FROM interview_feedback_transcripts t
+      WHERE t.owner=excluded.owner AND t.report_id=excluded.id) RETURNING id`)
     .bind(owner, id, title, recordingId, source, new Date(now).toISOString(), leaseUntil, now).first();
-  if (!acquired) throw interviewError(409, '같은 녹음의 피드백을 처리 중입니다. 잠시 후 저장된 피드백을 확인해 주세요.');
+  if (!acquired) {
+    const report = await interviewFindReport(db, owner, id);
+    if (report?.has_transcript) return interviewJson({report: interviewReport(report)});
+    throw interviewError(409, '같은 녹음의 피드백을 처리 중입니다. 잠시 후 저장된 피드백을 확인해 주세요.');
+  }
 
+  const release = db.prepare('UPDATE interview_feedback_reports SET lease_until=0 WHERE owner=? AND id=? AND lease_until=?')
+    .bind(owner, id, leaseUntil);
   try {
-    const text = transcript || await interviewTranscribe(audio || await interviewReadDriveAudio(settings, recording), env);
+    const savedTranscript = transcript
+      ? interviewPlainTranscript(transcript, '분석을 요청할 때 입력한 전사문입니다.')
+      : await interviewTranscribe(audio || await interviewReadDriveAudio(settings, recording), env);
+    const text = interviewTranscriptForAnalysis(savedTranscript);
+    if (existing) {
+      await db.batch([interviewWriteTranscript(db, owner, id, savedTranscript, false), release]);
+      return interviewJson({report: interviewReport(await interviewFindReport(db, owner, id))});
+    }
+    if (savedTranscript.segments.reduce((length, segment) => length + segment.text.length, 0) < 80) {
+      throw interviewError(422, '피드백에 필요한 대화가 충분히 전사되지 않았습니다.');
+    }
     const feedback = await interviewGenerateFeedback(text, env, source);
-    const report = await interviewSaveReport(db, owner, title, recordingId, source, feedback, id);
+    const report = await interviewSaveReport(db, owner, title, recordingId, source, feedback, id, savedTranscript);
     return interviewJson({report}, 201);
   } catch (error) {
-    await db.prepare('DELETE FROM interview_feedback_reports WHERE owner=? AND id=? AND feedback IS NULL AND lease_until=?')
+    if (existing) await release.run();
+    else await db.prepare('DELETE FROM interview_feedback_reports WHERE owner=? AND id=? AND feedback IS NULL AND lease_until=?')
       .bind(owner, id, leaseUntil).run();
     throw error;
   }
@@ -466,7 +579,7 @@ async function handleInterviewFeedback(request, env, ctx, url) {
     const importToken = env.INTERVIEW_FEEDBACK_IMPORT_TOKEN;
     const configured = Boolean(ownerEmail && typeof password === 'string' && password.length >= 4 && password.length <= 128);
     const db = env.DB;
-    if (action === '/import') {
+    if (action === '/import' || action === '/import-transcript') {
       if (request.method !== 'POST') return interviewJson({error: '지원하지 않는 요청입니다.'}, 405, {Allow: 'POST'});
       const credential = request.headers.get('Authorization')?.match(/^Bearer ([\w-]{32,256})$/i)?.[1];
       if (request.headers.has('Origin') || !configured || !db || typeof importToken !== 'string' || importToken.length < 32
@@ -474,7 +587,10 @@ async function handleInterviewFeedback(request, env, ctx, url) {
         return interviewJson({error: '피드백을 가져올 권한이 없습니다.'}, 403);
       }
       await interviewPrepareDb(db);
-      return await interviewStorePrepared(request, db, await interviewHash(ownerEmail), 'prepared');
+      const owner = await interviewHash(ownerEmail);
+      return action === '/import-transcript'
+        ? await interviewStoreTranscript(request, db, owner)
+        : await interviewStorePrepared(request, db, owner, 'prepared');
     }
 
     const visitor = request.headers.get('oai-authenticated-user-id');
@@ -495,18 +611,23 @@ async function handleInterviewFeedback(request, env, ctx, url) {
     const passwordRevision = await interviewHash(`${owner}:${importToken ?? ''}:${password}`);
     await interviewPrepareDb(db);
     if (action === '/unlock' && request.method === 'POST') return await interviewUnlock(request, db, owner, visitor, password, passwordRevision);
-    const tokenHash = await interviewRequestSession(request, db, owner, visitor, passwordRevision);
-    if (session) return interviewJson({authenticated: true, unlocked: Boolean(tokenHash), configured});
+    const record = await interviewRequestSession(request, db, owner, visitor, passwordRevision);
+    if (session) return interviewJson({authenticated: true, unlocked: Boolean(record), configured, ...interviewSessionExpiry(record?.expires_at)});
     if (action === '/lock' && request.method === 'POST') {
-      if (tokenHash) await db.prepare('DELETE FROM interview_feedback_sessions WHERE token_hash=?').bind(tokenHash).run();
+      if (record) await db.prepare('DELETE FROM interview_feedback_sessions WHERE token_hash=?').bind(record.token_hash).run();
       return interviewJson({unlocked: false}, 200, {'Set-Cookie': interviewSessionCookie('', 0)});
     }
-    if (!tokenHash) return interviewJson({error: '비밀번호를 입력해 면접 피드백을 열어 주세요.'}, 401);
+    if (!record) return interviewJson({error: '비밀번호를 입력해 면접 피드백을 열어 주세요.'}, 401);
     const settings = interviewDriveSettings(env, ctx);
     if (action === '/recordings' && request.method === 'GET') return await interviewRecordings(settings, Boolean(env.OPENAI_API_KEY));
     if (action === '/reports' && request.method === 'GET') return await interviewGetReports(db, owner);
     if (action === '/reports' && request.method === 'POST') return await interviewStorePrepared(request, db, owner, 'manual');
     if (action === '/analyze' && request.method === 'POST') return await interviewAnalyze(request, env, owner, settings);
+    const transcriptMatch = action.match(/^\/reports\/([a-f0-9]{64})\/transcript$/);
+    if (transcriptMatch) {
+      const id = transcriptMatch[1];
+      return request.method === 'GET' ? await interviewGetTranscript(db, owner, id) : await interviewStoreTranscript(request, db, owner, id);
+    }
     return interviewJson({error: '면접 피드백 경로를 찾지 못했습니다.'}, 404);
   } catch (error) {
     return interviewJson({error: error.interviewStatus ? error.message : '면접 피드백을 처리하지 못했습니다. 다시 시도해 주세요.'}, error.interviewStatus ?? 500);

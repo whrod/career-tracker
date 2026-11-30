@@ -37,6 +37,7 @@ let skippedCandidates={};
 let canManageSkipped=false;
 let candidateFilter=location.hash==='#closed-candidates'?'closed':'active';
 let closedCandidates=[];
+let pendingCandidates=[];
 
 function candidateDecision(candidate, record){
  const id=esc(candidate.id);
@@ -62,6 +63,7 @@ function candidates(){
   +(canManageSkipped
    ? `<button class="btn" data-candidate-filter="skipped" aria-pressed="${candidateFilter==='skipped'}">지원 안 함 (${skipped.length})</button>`
    : '<a class="btn" target="_top" href="/signin-with-chatgpt?return_to=%2F%23candidates">지원 안 함·메모 관리를 위해 로그인</a>')
+  +`<button class="btn" data-candidate-filter="pending" aria-pressed="${candidateFilter==='pending'}">재확인 대기 (${pendingCandidates.filter(item=>!Object.hasOwn(skippedCandidates,item.id)).length})</button>`
   +`<button class="btn" data-candidate-filter="closed" aria-pressed="${candidateFilter==='closed'}">미지원 마감 (${closedCandidates.length})</button>`;
  const cards=candidateFilter==='skipped'
   ? skipped.sort((a,b)=>b.updatedAt.localeCompare(a.updatedAt)).map(record=>({candidate:record.candidate,record}))
@@ -73,6 +75,15 @@ function candidates(){
     <p>${esc(candidate.platform)} · ${esc(closedOn)} · ${esc(reason)}</p>
     <a class="btn" href="${esc(safeUrl(candidate.url))}" target="_blank" rel="noopener">공고 원문 보기</a>
    </article>`).join('')||'<div class="empty">미지원 마감 기록이 없습니다.</div>'
+  : candidateFilter==='pending'
+  ? pendingCandidates.filter(item=>!Object.hasOwn(skippedCandidates,item.id)).map(item=>`<article class="card">
+    <span class="badge">재확인 대기</span>
+    <h3>${esc(item.company)} · ${esc(item.role)}</h3>
+    <p>${esc(item.platform)} · 마지막으로 확인한 마감 ${esc(item.deadline||'미확인')}</p>
+    <p>${esc(item.recheckNote||'현재 접수 상태를 확인 중입니다.')}</p>
+    <p class="muted">마지막 접수 확인 ${esc(item.verifiedAt||'미확인')} · 재조회 ${esc(item.recheckAttemptAt||'미확인')}</p>
+    <a class="btn" href="${esc(safeUrl(item.url))}" target="_blank" rel="noopener">공고 원문 보기</a>
+   </article>`).join('')||'<div class="empty">재확인 대기 공고가 없습니다.</div>'
   : cards.map(({candidate:a,record})=>`<article class="card" data-order-candidate="${esc(a.id)}">
  <span class="badge">${record?'지원 안 함':esc(a.priority||'검토 후보')}</span>
  <h3>${esc(a.company)} · ${esc(a.role)}</h3>
@@ -127,7 +138,7 @@ function candidates(){
   };
  });
 }
-async function loadState(){try{const r=await fetch('/api/state',{cache:'no-store'});if(!r.ok)throw Error();const state=await r.json();closedCandidates=state.closedCandidates||[];listOrders=state.listOrders||{};profileProgress=state.profileProgress||{};skippedCandidates=state.skippedCandidates||{};canManageSkipped=state.canManageSkipped===true;if(!canManageSkipped&&candidateFilter==="skipped")candidateFilter="active";DATA=state.data;apps=DATA.applications;REVIEW=state.reviews;LINKS=state.links;REQUESTS=state.requests||{};reviews();render();candidates();$('#stamp').textContent='마지막 확인 '+DATA.updatedAt+' · 한국 시간';$('#notice').textContent=DATA.notice;}catch{$('#notice').textContent='서버 기록을 불러오지 못했습니다. 새로고침 후 다시 시도해 주세요. 아래 내용은 배포 당시 자료이며 저장 상태를 확인할 수 없습니다.';$('#issues').innerHTML='<div class="empty">서버 연결 후 체크·메모를 사용할 수 있습니다.</div>';}}
+async function loadState(){try{const r=await fetch('/api/state',{cache:'no-store'});if(!r.ok)throw Error();const state=await r.json();closedCandidates=state.closedCandidates||[];pendingCandidates=state.pendingCandidates||state.data.candidateVerificationPending||[];listOrders=state.listOrders||{};profileProgress=state.profileProgress||{};skippedCandidates=state.skippedCandidates||{};canManageSkipped=state.canManageSkipped===true;if(!canManageSkipped&&candidateFilter==="skipped")candidateFilter="active";DATA=state.data;apps=DATA.applications;REVIEW=state.reviews;LINKS=state.links;REQUESTS=state.requests||{};reviews();render();candidates();$('#stamp').textContent='마지막 확인 '+DATA.updatedAt+' · 한국 시간';$('#notice').textContent=DATA.notice;}catch{$('#notice').textContent='서버 기록을 불러오지 못했습니다. 새로고침 후 다시 시도해 주세요. 아래 내용은 배포 당시 자료이며 저장 상태를 확인할 수 없습니다.';$('#issues').innerHTML='<div class="empty">서버 연결 후 체크·메모를 사용할 수 있습니다.</div>';}}
 const originalLoadState=loadState;
 const manualApplicationForm=$('#manual-application');
 manualApplicationForm.onsubmit=async event=>{

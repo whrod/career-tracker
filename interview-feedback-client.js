@@ -16,6 +16,13 @@
  const driveFolder = find('#feedback-drive-folder');
  const driveSignIn = find('#feedback-drive-sign-in');
  const refreshRecordings = find('#feedback-refresh');
+ const driveRequestForm = find('#feedback-drive-request-form');
+ const driveRequestInput = find('#feedback-drive-recording-url');
+ const driveRequestSubmit = driveRequestForm.querySelector('button');
+ const driveSubmitStatus = find('#feedback-drive-submit-status');
+ const driveRequestList = find('#feedback-drive-requests');
+ const driveRequestsStatus = find('#feedback-drive-requests-status');
+ const refreshDriveRequests = find('#feedback-refresh-drive-requests');
  const reportsList = find('#feedback-reports');
  const reportsStatus = find('#feedback-reports-status');
  const refreshReports = find('#feedback-refresh-reports');
@@ -31,6 +38,7 @@
 
  let accessVersion = 0;
  let reportsVersion = 0;
+ let driveRequestsVersion = 0;
  let accessRequest;
  let dataRequest;
  let expiryTimer;
@@ -38,9 +46,11 @@
  let unlocked = false;
  let locking = false;
  let analysisRunning = false;
+ let driveRequestSaving = false;
  let audioPreviewUrl;
  let drive = {};
  let reports = [];
+ let driveRequests = [];
  const defaultAudioLimit = 24 * 1024 * 1024;
 
  async function request(endpoint, {body, signal} = {}) {
@@ -99,10 +109,13 @@
   sessionExpiresAt = 0;
   unlocked = false;
   analysisRunning = false;
+  driveRequestSaving = false;
   workspace.hidden = true;
   lockButton.hidden = true;
   drive = {};
   reports = [];
+  driveRequests = [];
+  driveRequestForm.reset();
   uploadForm.reset();
   transcriptForm.reset();
   titleInput.value = '';
@@ -111,10 +124,11 @@
   transcriptForm.querySelector('details').open = false;
   dropPreview();
   recordings.replaceChildren();
+  driveRequestList.replaceChildren();
   reportsList.replaceChildren();
   displayLink(driveFolder, '');
   displayLink(driveSignIn, '');
-  [actionStatus, driveStatus, reportsStatus, analysisStatus].forEach(element => status(element, ''));
+  [actionStatus, driveStatus, driveSubmitStatus, driveRequestsStatus, reportsStatus, analysisStatus].forEach(element => status(element, ''));
  }
 
  function showGate(message, {login = '', unlock = false, retryAction, error = false} = {}) {
@@ -143,9 +157,12 @@
   workspace.hidden = false;
   lockButton.hidden = false;
   refreshRecordings.disabled = false;
+  refreshDriveRequests.disabled = false;
+  driveRequestSubmit.disabled = false;
   refreshReports.disabled = false;
   updateAnalysisControls();
   loadRecordings();
+  loadDriveRequests();
   loadReports();
  }
 
@@ -229,17 +246,147 @@
   return (size / (1024 * 1024)).toLocaleString('ko-KR', {maximumFractionDigits: 1}) + ' MB';
  };
 
+ const driveRequestLabels = {pending: '대기 중', processing: '분석 중', completed: '완료', failed: '실패'};
+
+ function driveRequestBadge(state) {
+  const label = driveRequestLabels[state] || '상태 확인 필요';
+  return `<span class="badge${state === 'failed' ? ' feedback-request-failed' : ''}">${label}</span>`;
+ }
+
+ function driveRecordingUrl(value) {
+  const candidate = driveLink(value);
+  if (!candidate) return '';
+  const url = new URL(candidate);
+  if (url.username || url.password || url.port) return '';
+  const pathId = url.pathname.match(/^\/file\/d\/([\w-]+)(?:\/(?:view|preview))?\/?$/)?.[1];
+  const queryId = /^\/(?:open|uc)\/?$/.test(url.pathname) ? url.searchParams.get('id') : '';
+  return /^[\w-]+$/.test(pathId || queryId || '') ? url.href : '';
+ }
+
+ function renderDriveRequests() {
+  driveRequestList.innerHTML = driveRequests.map(item => {
+   const url = driveRecordingUrl(item.url);
+   const updated = dateText(item.updatedAt || item.requestedAt);
+   const failure = item.status === 'failed' ? item.error || '녹음을 분석하지 못했습니다.' : '';
+   return `<li><div>
+    <div class="feedback-request-title"><strong>${esc(item.title || 'Drive 녹음')}</strong>${driveRequestBadge(item.status)}</div>
+    ${updated ? `<div class="muted">${esc(updated)}</div>` : ''}
+    ${failure ? `<div class="muted">${esc(failure)}</div>` : ''}
+    </div><div class="feedback-actions">
+    ${url ? `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">Drive 파일 열기</a>` : ''}
+    ${item.status === 'completed' && item.reportId ? `<button type="button" class="btn" data-drive-report="${esc(item.reportId)}">피드백 보기</button>` : ''}
+    ${item.status === 'failed' && item.retryable && url ? `<button type="button" class="btn" data-drive-retry="${esc(item.recordingId)}" ${driveRequestSaving ? 'disabled' : ''}>다시 요청</button>` : ''}
+    </div></li>`;
+  }).join('');
+ }
+
+ async function loadDriveRequests() {
+  const version = accessVersion;
+  const generation = ++driveRequestsVersion;
+  refreshDriveRequests.disabled = true;
+  status(driveRequestsStatus, '분석 요청 내역을 불러오는 중입니다.');
+  try {
+   const {requests} = await request('drive-requests', {signal: dataRequest.signal});
+   if (version !== accessVersion || generation !== driveRequestsVersion) return;
+   const sawCompletion = driveRequests.length && requests.some(item => item.reportId && !reports.some(report => report.id === item.reportId));
+   driveRequests = requests;
+   renderDriveRequests();
+   renderRecordings();
+   status(driveRequestsStatus, requests.length ? '' : '접수한 Drive 분석 요청이 없습니다.');
+   if (sawCompletion) loadReports();
+  } catch (error) {
+   if (version !== accessVersion || generation !== driveRequestsVersion) return;
+   if (error.status === 401) return sessionExpired();
+   status(driveRequestsStatus, error.message, true);
+  } finally {
+   if (version === accessVersion && generation === driveRequestsVersion) refreshDriveRequests.disabled = false;
+  }
+ }
+
+ function setDriveRequestSaving(saving) {
+  driveRequestSaving = saving;
+  driveRequestSubmit.disabled = saving;
+  panel.querySelectorAll('[data-drive-retry], [data-queue-recording]').forEach(button => {button.disabled = saving;});
+ }
+
+ async function saveDriveRequest(payload, message) {
+  if (!unlocked || driveRequestSaving) return false;
+  const version = accessVersion;
+  setDriveRequestSaving(true);
+  status(message, 'Drive 분석 요청을 접수하는 중입니다.');
+  try {
+   const {request: item} = await request('drive-requests', {body: payload, signal: dataRequest.signal});
+   if (version !== accessVersion) return false;
+   const refreshPending = refreshDriveRequests.disabled;
+   ++driveRequestsVersion;
+   driveRequests = [item, ...driveRequests.filter(existing => existing.recordingId !== item.recordingId)];
+   renderDriveRequests();
+   renderRecordings();
+   if (message !== driveRequestsStatus) status(driveRequestsStatus, '');
+   const confirmation = {
+    pending: 'Drive 녹음 분석 요청을 접수했습니다. 요청 내역에서 진행 상태를 확인할 수 있습니다.',
+    processing: '이 녹음을 분석 중입니다.',
+    completed: '이 녹음의 피드백이 준비되었습니다.',
+    failed: '기존 요청이 실패했습니다. 요청 내역에서 사유를 확인해 주세요.'
+   };
+   status(message, confirmation[item.status] || '요청 내역을 새로고침해 상태를 확인해 주세요.', item.status === 'failed');
+   if (item.reportId && !reports.some(report => report.id === item.reportId)) loadReports();
+   if (refreshPending) loadDriveRequests();
+   return true;
+  } catch (error) {
+   if (version !== accessVersion) return false;
+   if (error.status === 401) sessionExpired();
+   else status(message, error.message, true);
+   return false;
+  } finally {
+   if (version === accessVersion) setDriveRequestSaving(false);
+  }
+ }
+
+ driveRequestForm.addEventListener('submit', async event => {
+  event.preventDefault();
+  const input = driveRequestInput.value.trim();
+  const url = driveRecordingUrl(input);
+  if (!url) {
+   status(driveSubmitStatus, 'Google Drive에서 녹음 파일의 링크를 복사해 입력해 주세요.', true);
+   driveRequestInput.focus();
+   return;
+  }
+  if (await saveDriveRequest({url, title: titleInput.value.trim()}, driveSubmitStatus) && driveRequestInput.value.trim() === input) driveRequestInput.value = '';
+ });
+
+ refreshDriveRequests.addEventListener('click', loadDriveRequests);
+ driveRequestList.addEventListener('click', async event => {
+  const button = event.target.closest('button');
+  if (!button) return;
+  if (button.dataset.driveRetry) {
+   const item = driveRequests.find(entry => entry.recordingId === button.dataset.driveRetry);
+   if (item?.retryable) await saveDriveRequest({url: item.url, retry: true}, driveRequestsStatus);
+  }
+  const reportId = button.dataset.driveReport;
+  if (reportId) {
+   const version = accessVersion;
+   if (!reports.some(report => report.id === reportId)) await loadReports();
+   if (version !== accessVersion) return;
+   if (reports.some(report => report.id === reportId)) showReport(reportId);
+   else status(driveRequestsStatus, '피드백을 불러오지 못했습니다. 다시 시도해 주세요.', true);
+  }
+ });
+
  function renderRecordings() {
   recordings.innerHTML = (drive.recordings || []).map(recording => {
    const url = driveLink(recording.webViewLink);
    const saved = reports.find(report => report.recordingId === recording.id);
+   const queued = driveRequests.find(item => item.recordingId === recording.id);
    const metadata = [dateText(recording.createdAt || recording.modifiedAt), fileSize(recording.size)].filter(Boolean).join(' · ');
    return `<li><div class="recording-name"><strong>${esc(recording.name)}</strong>${metadata ? `<div class="muted">${esc(metadata)}</div>` : ''}</div>
     <div class="feedback-actions">
      ${url ? `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">Drive에서 듣기</a>` : ''}
      ${saved ? `<button type="button" class="btn" data-open-report="${esc(saved.id)}">피드백 보기</button>` : ''}
-     ${drive.canAnalyzeAudio && !saved ? `<button type="button" class="btn btn-primary" data-analyze-recording="${esc(recording.id)}" ${analysisRunning ? 'disabled' : ''}>녹음 분석</button>` : ''}
-     ${!drive.canAnalyzeAudio && !saved ? `<button type="button" class="btn" data-copy-recording="${esc(recording.id)}">Codex 요청 복사</button>` : ''}
+     ${!saved && queued ? driveRequestBadge(queued.status) : ''}
+     ${drive.canAnalyzeAudio && !saved && !queued ? `<button type="button" class="btn btn-primary" data-analyze-recording="${esc(recording.id)}" ${analysisRunning ? 'disabled' : ''}>녹음 분석</button>` : ''}
+     ${drive.canRequestDrive && !saved && !queued && !drive.canAnalyzeAudio ? `<button type="button" class="btn btn-primary" data-queue-recording="${esc(recording.id)}" ${driveRequestSaving ? 'disabled' : ''}>분석 요청</button>` : ''}
+     ${!drive.canAnalyzeAudio && !drive.canRequestDrive && !saved ? `<button type="button" class="btn" data-copy-recording="${esc(recording.id)}">Codex 요청 복사</button>` : ''}
     </div></li>`;
   }).join('');
  }
@@ -255,9 +402,12 @@
    displayLink(driveFolder, driveLink(result.folderUrl));
    displayLink(driveSignIn, signInLink(result.signInUrl));
    renderRecordings();
-   status(driveStatus, result.driveError || (result.driveAvailable
-    ? `${result.recordings.length}개 녹음${result.recordings.length > 0 ? '' : ' · Drive 폴더에 녹음을 추가해 주세요.'}`
-    : 'Drive 폴더를 열어 녹음을 확인해 주세요.'), Boolean(result.driveError));
+   const cachedAt = result.recordingsSource === 'cache' ? dateText(result.cachedAt) : '';
+   const count = result.recordings.length;
+   const overview = result.driveAvailable
+    ? `${count}개 녹음${cachedAt ? ' · 마지막 동기화 ' + cachedAt : ''}${!count && !cachedAt ? ' · Drive 폴더에 녹음을 추가해 주세요.' : ''}`
+    : 'Drive 폴더를 열어 녹음을 확인해 주세요.';
+   status(driveStatus, result.driveAvailable ? overview : result.driveError || overview, Boolean(result.driveError && !result.driveAvailable));
   } catch (error) {
    if (version !== accessVersion) return;
    if (error.status === 401) return sessionExpired();
@@ -453,7 +603,7 @@
   recordings.querySelectorAll('[data-analyze-recording]').forEach(button => {button.disabled = analysisRunning;});
   codexCopy.hidden = !!drive.canAnalyzeAudio;
   status(analysisStatus, drive.analysisAvailable || drive.canUploadAudio ? ''
-   : '이관사에서 자동 분석을 사용할 수 없습니다. Codex 분석 요청을 복사해 채팅에 붙여넣으세요.');
+   : '첨부 파일 분석을 사용할 수 없습니다.');
  }
 
  async function analyze(body) {
@@ -489,6 +639,13 @@
   const button = event.target.closest('button');
   if (button?.dataset.openReport) showReport(button.dataset.openReport);
   if (button?.dataset.analyzeRecording) analyze({recordingId: button.dataset.analyzeRecording, title: titleInput.value.trim()});
+  if (button?.dataset.queueRecording) {
+   const recording = drive.recordings.find(item => item.id === button.dataset.queueRecording);
+   if (recording) {
+    const url = driveRecordingUrl(recording.webViewLink) || 'https://drive.google.com/file/d/' + encodeURIComponent(recording.id) + '/view';
+    saveDriveRequest({url, title: titleInput.value.trim() || recording.name.slice(0, 160)}, driveStatus);
+   }
+  }
   if (button?.dataset.copyRecording) {
    const recording = drive.recordings.find(item => item.id === button.dataset.copyRecording);
    if (recording) copyCodexRequest(recording);

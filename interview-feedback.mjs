@@ -11,6 +11,18 @@ const interviewTranscriptPayloadLimit = 1024000;
 const interviewReportId = /^[a-f0-9]{64}$/;
 const interviewDriveId = /^[\w-]{8,180}$/;
 const interviewAudioFile = /\.(?:flac|mp3|mp4|mpeg|mpga|m4a|ogg|wav|webm)$/i;
+const interviewDriveLeaseMs = 30 * 60 * 1000;
+const interviewDriveAttempts = 3;
+const interviewDriveFailureMessages = {
+  drive_access: 'Google Drive에서 이 녹음 파일에 접근하지 못했습니다.',
+  download_failed: 'Google Drive에서 녹음을 가져오지 못했습니다.',
+  invalid_audio: '지원되는 형식의 면접 녹음인지 확인해 주세요.',
+  transcription_failed: '녹음을 전사하지 못했습니다.',
+  feedback_failed: '면접 피드백을 생성하지 못했습니다.',
+  import_failed: '전사문과 피드백을 이관사에 저장하지 못했습니다.',
+  worker_error: '면접 녹음 처리 중 문제가 발생했습니다.',
+  lease_expired: '면접 녹음 처리가 제한 시간 안에 끝나지 않았습니다.',
+};
 
 function interviewJson(value, status = 200, headers = {}) {
   return Response.json(value, {status, headers: {'Cache-Control': 'private, no-store', ...headers}});
@@ -51,6 +63,17 @@ async function interviewPrepareDb(db) {
       owner TEXT NOT NULL, report_id TEXT NOT NULL, transcript TEXT NOT NULL,
       PRIMARY KEY (owner, report_id),
       FOREIGN KEY (owner, report_id) REFERENCES interview_feedback_reports (owner, id) ON DELETE CASCADE
+    )`),
+    db.prepare(`CREATE TABLE IF NOT EXISTS interview_feedback_drive_requests (
+      owner TEXT NOT NULL, recording_id TEXT NOT NULL, title TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','processing','completed','failed')),
+      requested_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+      lease_token TEXT, lease_until INTEGER NOT NULL DEFAULT 0, available_at INTEGER NOT NULL DEFAULT 0,
+      report_id TEXT, error_code TEXT, retryable INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (owner, recording_id)
+    )`),
+    db.prepare(`CREATE TABLE IF NOT EXISTS interview_feedback_drive_catalog (
+      owner TEXT PRIMARY KEY, fetched_at INTEGER NOT NULL, recordings TEXT NOT NULL
     )`),
   ]);
 }
@@ -290,6 +313,194 @@ async function interviewStoreTranscript(request, db, owner, reportId) {
   return interviewJson(importing ? {id: reportId} : {transcript}, 201);
 }
 
+const interviewDriveFileUrl = id => `https://drive.google.com/file/d/${id}/view`;
+
+function interviewDriveUrlId(value) {
+  const message = 'Google Drive의 녹음 파일 링크를 입력해 주세요.';
+  if (typeof value !== 'string' || value.length > 2048) throw interviewError(400, message);
+  let url;
+  try { url = new URL(value.trim()); } catch { throw interviewError(400, message); }
+  if (url.protocol !== 'https:' || url.hostname !== 'drive.google.com' || url.port || url.username || url.password) {
+    throw interviewError(400, message);
+  }
+  const file = url.pathname.match(/^\/file\/d\/([\w-]+)(?:\/(?:view|preview))?\/?$/);
+  const lookup = /^\/(?:open|uc)\/?$/.test(url.pathname) && url.searchParams.getAll('id').length === 1;
+  const id = file?.[1] ?? (lookup ? url.searchParams.get('id') : '');
+  if (!interviewDriveId.test(id)) throw interviewError(400, message);
+  return id;
+}
+
+function interviewDriveReportLookup(match) {
+  return `SELECT r.id FROM interview_feedback_reports r JOIN interview_feedback_transcripts t
+    ON t.owner=r.owner AND t.report_id=r.id WHERE ${match} AND r.feedback IS NOT NULL
+    ORDER BY CASE WHEN r.source='prepared' THEN 0 ELSE 1 END, r.created_at DESC LIMIT 1`;
+}
+
+const interviewDriveRequestColumns = `q.*, (${interviewDriveReportLookup('r.owner=q.owner AND r.recording_id=q.recording_id')}) AS available_report_id`;
+
+function interviewDriveRequest(row, now = Date.now()) {
+  const reportId = row.report_id ?? row.available_report_id ?? null;
+  const expired = row.status === 'processing' && row.lease_until <= now;
+  const status = reportId ? 'completed' : expired ? (row.attempts < interviewDriveAttempts ? 'pending' : 'failed') : row.status;
+  const errorCode = expired ? 'lease_expired' : row.error_code;
+  return {
+    recordingId: row.recording_id, url: interviewDriveFileUrl(row.recording_id), title: row.title,
+    status, requestedAt: new Date(row.requested_at).toISOString(), updatedAt: new Date(row.updated_at).toISOString(),
+    attempts: row.attempts, reportId,
+    error: status === 'failed' ? interviewDriveFailureMessages[errorCode] ?? interviewDriveFailureMessages.worker_error : null,
+    retryable: status === 'failed' && (expired || Boolean(row.retryable)),
+  };
+}
+
+function interviewFindDriveRequest(db, owner, id) {
+  return db.prepare(`SELECT ${interviewDriveRequestColumns} FROM interview_feedback_drive_requests q
+    WHERE q.owner=? AND q.recording_id=?`).bind(owner, id).first();
+}
+
+async function interviewListDriveRequests(db, owner) {
+  const result = await db.prepare(`SELECT ${interviewDriveRequestColumns} FROM interview_feedback_drive_requests q
+    WHERE q.owner=? ORDER BY q.requested_at DESC, q.recording_id LIMIT 100`).bind(owner).all();
+  const now = Date.now();
+  return interviewJson({requests: result.results.map(row => interviewDriveRequest(row, now))});
+}
+
+async function interviewQueueDriveRequest(request, db, owner) {
+  const body = await interviewReadJson(request, 12000);
+  const id = interviewDriveUrlId(body.url);
+  const title = interviewText(body.title, 200, true);
+  if (body.retry !== undefined && typeof body.retry !== 'boolean') throw interviewError(400, '재요청 여부를 확인해 주세요.');
+  const now = Date.now();
+  if (body.retry) {
+    const existing = await interviewFindDriveRequest(db, owner, id);
+    if (!existing) throw interviewError(404, '다시 요청할 녹음 분석을 찾지 못했습니다.');
+    const current = interviewDriveRequest(existing, now);
+    if (current.status !== 'failed') return interviewJson({request: current});
+    if (!current.retryable) throw interviewError(409, '이 녹음의 실패 원인을 확인하고 새로운 녹음을 요청해 주세요.');
+    await db.prepare(`UPDATE interview_feedback_drive_requests SET
+      status='pending', updated_at=?, title=COALESCE(?,title), attempts=0, lease_token=NULL, lease_until=0,
+      available_at=0, error_code=NULL, retryable=0
+      WHERE owner=? AND recording_id=? AND ((status='failed' AND retryable=1)
+        OR (status='processing' AND lease_until<=? AND attempts>=?))`)
+      .bind(now, title || null, owner, id, now, interviewDriveAttempts).run();
+    return interviewJson({request: interviewDriveRequest(await interviewFindDriveRequest(db, owner, id))});
+  }
+
+  const existingReport = await db.prepare(interviewDriveReportLookup('r.owner=? AND r.recording_id=?')).bind(owner, id).first();
+  const added = await db.prepare(`INSERT INTO interview_feedback_drive_requests
+    (owner,recording_id,title,status,requested_at,updated_at,report_id) VALUES (?,?,?,?,?,?,?)
+    ON CONFLICT(owner,recording_id) DO NOTHING RETURNING recording_id`)
+    .bind(owner, id, title, existingReport ? 'completed' : 'pending', now, now, existingReport?.id ?? null).first();
+  return interviewJson({request: interviewDriveRequest(await interviewFindDriveRequest(db, owner, id))}, added ? 201 : 200);
+}
+
+async function interviewClaimDriveRequest(db, owner) {
+  const now = Date.now();
+  const leaseToken = crypto.randomUUID().replaceAll('-', '');
+  const leaseUntil = now + interviewDriveLeaseMs;
+  const row = await db.prepare(`UPDATE interview_feedback_drive_requests SET
+    status='processing', attempts=attempts+1, lease_token=?, lease_until=?, updated_at=?, available_at=0,
+    error_code=NULL, retryable=0 WHERE owner=? AND recording_id=(
+      SELECT q.recording_id FROM interview_feedback_drive_requests q WHERE q.owner=? AND q.attempts<? AND
+        ((q.status='pending' AND q.available_at<=?) OR (q.status='processing' AND q.lease_until<=?)
+          OR (q.status='failed' AND q.retryable=1 AND q.available_at>0 AND q.available_at<=?))
+        AND NOT EXISTS(${interviewDriveReportLookup('r.owner=q.owner AND r.recording_id=q.recording_id')})
+      ORDER BY q.requested_at, q.recording_id LIMIT 1
+    ) RETURNING *`)
+    .bind(leaseToken, leaseUntil, now, owner, owner, interviewDriveAttempts, now, now, now).first();
+  if (!row) return interviewJson({request: null});
+
+  const existing = await db.prepare(`SELECT r.id FROM interview_feedback_reports r WHERE r.owner=? AND r.recording_id=?
+    AND r.feedback IS NOT NULL ORDER BY CASE WHEN r.source='prepared' THEN 0 ELSE 1 END, r.created_at DESC LIMIT 1`)
+    .bind(owner, row.recording_id).first();
+  return interviewJson({request: {
+    ...interviewDriveRequest(row, now), leaseToken, leaseExpiresAt: new Date(leaseUntil).toISOString(), existingReportId: existing?.id ?? null,
+  }});
+}
+
+async function interviewUpdateDriveRequest(db, owner, body) {
+  const id = interviewRecordingId(body.recordingId);
+  const lease = body.leaseToken;
+  const now = Date.now();
+  if (!id || typeof lease !== 'string' || !/^[a-f0-9]{32}$/.test(lease)) throw interviewError(400, '분석 요청 번호와 작업 토큰을 확인해 주세요.');
+  const current = await interviewFindDriveRequest(db, owner, id);
+  if (!current) throw interviewError(404, '등록된 Drive 녹음 분석을 찾지 못했습니다.');
+  const displayed = interviewDriveRequest(current, now);
+  const isCurrentLease = current.status === 'processing' && current.lease_token === lease && current.lease_until > now;
+  if (!isCurrentLease && displayed.status === 'completed' && body.action === 'complete') return interviewJson({request: displayed});
+  if (!isCurrentLease) throw interviewError(409, '이 작업의 처리 권한이 만료됐습니다.');
+
+  const active = 'owner=? AND recording_id=? AND status=\'processing\' AND lease_token=? AND lease_until>?';
+  let statement;
+  if (body.action === 'renew') {
+    statement = db.prepare(`UPDATE interview_feedback_drive_requests SET lease_until=?, updated_at=? WHERE ${active} RETURNING *`)
+      .bind(now + interviewDriveLeaseMs, now, owner, id, lease, now);
+  } else if (body.action === 'complete') {
+    if (body.reportId != null && (typeof body.reportId !== 'string' || !interviewReportId.test(body.reportId))) {
+      throw interviewError(400, '저장된 면접 피드백 번호를 확인해 주세요.');
+    }
+    const wantedReport = body.reportId == null ? '' : ' AND r.id=?';
+    const bindings = body.reportId == null ? [owner, id] : [owner, id, body.reportId];
+    const report = await db.prepare(interviewDriveReportLookup('r.owner=? AND r.recording_id=?' + wantedReport)).bind(...bindings).first();
+    if (!report) throw interviewError(409, '전사문과 피드백이 저장되면 완료로 표시할 수 있습니다.');
+    statement = db.prepare(`UPDATE interview_feedback_drive_requests SET
+      status='completed', report_id=?, updated_at=?, lease_token=NULL, lease_until=0, available_at=0, error_code=NULL, retryable=0
+      WHERE ${active} RETURNING *`).bind(report.id, now, owner, id, lease, now);
+  } else {
+    if (body.retryable !== undefined && typeof body.retryable !== 'boolean') throw interviewError(400, '재시도 여부를 확인해 주세요.');
+    const knownCode = typeof body.errorCode === 'string' && Object.hasOwn(interviewDriveFailureMessages, body.errorCode);
+    const code = knownCode ? body.errorCode : 'worker_error';
+    const retryable = body.retryable === true;
+    const availableAt = retryable && current.attempts < interviewDriveAttempts ? now + current.attempts * 5 * 60 * 1000 : 0;
+    statement = db.prepare(`UPDATE interview_feedback_drive_requests SET
+      status='failed', updated_at=?, lease_token=NULL, lease_until=0, available_at=?, error_code=?, retryable=?
+      WHERE ${active} RETURNING *`).bind(now, availableAt, code, Number(retryable), owner, id, lease, now);
+  }
+  const row = await statement.first();
+  if (!row) throw interviewError(409, '이 작업의 처리 권한이 만료됐습니다.');
+  const updated = interviewDriveRequest({...row, available_report_id: current.available_report_id}, now);
+  return interviewJson({request: body.action === 'renew' ? {...updated, leaseToken: lease, leaseExpiresAt: new Date(row.lease_until).toISOString()} : updated});
+}
+
+function interviewDriveCatalogDate(value) {
+  if (value == null || value === '') return null;
+  if (typeof value !== 'string' || value.length > 60 || !Number.isFinite(Date.parse(value))) {
+    throw interviewError(400, 'Drive 파일 목록의 날짜를 확인해 주세요.');
+  }
+  return new Date(value).toISOString();
+}
+
+async function interviewStoreDriveCatalog(db, owner, values) {
+  if (!Array.isArray(values) || values.length > 500) throw interviewError(400, 'Drive 파일 목록을 한 번에 500개까지 저장할 수 있습니다.');
+  const seen = new Set();
+  const recordings = values.map(value => {
+    const id = interviewRecordingId(value?.id);
+    const name = interviewText(value?.name, 255);
+    const mimeType = interviewText(value?.mimeType, 100);
+    const size = value?.size == null || value.size === '' ? null : Number(value.size);
+    if (!id || seen.has(id) || (!mimeType.startsWith('audio/') && !interviewAudioFile.test(name))
+      || (size !== null && (!Number.isSafeInteger(size) || size < 0))) {
+      throw interviewError(400, 'Drive 목록의 녹음 파일 정보를 확인해 주세요.');
+    }
+    seen.add(id);
+    return {id, name, size, mimeType, createdAt: interviewDriveCatalogDate(value.createdAt),
+      modifiedAt: interviewDriveCatalogDate(value.modifiedAt), webViewLink: interviewDriveFileUrl(id)};
+  }).sort((a, b) => String(b.modifiedAt ?? b.createdAt).localeCompare(String(a.modifiedAt ?? a.createdAt)));
+  const now = Date.now();
+  await db.prepare(`INSERT INTO interview_feedback_drive_catalog (owner,fetched_at,recordings) VALUES (?,?,?)
+    ON CONFLICT(owner) DO UPDATE SET fetched_at=excluded.fetched_at, recordings=excluded.recordings`)
+    .bind(owner, now, JSON.stringify(recordings)).run();
+  return interviewJson({cachedAt: new Date(now).toISOString(), count: recordings.length});
+}
+
+async function interviewDriveWorker(request, db, owner) {
+  const body = await interviewReadJson(request, 1024000);
+  if (body.action === 'list') return interviewListDriveRequests(db, owner);
+  if (body.action === 'claim') return interviewClaimDriveRequest(db, owner);
+  if (body.action === 'catalog') return interviewStoreDriveCatalog(db, owner, body.recordings);
+  if (['renew', 'complete', 'fail'].includes(body.action)) return interviewUpdateDriveRequest(db, owner, body);
+  throw interviewError(400, '지원하지 않는 Drive 작업입니다.');
+}
+
 function interviewDriveSettings(env, ctx) {
   const folder = env.INTERVIEW_DRIVE_FOLDER_ID;
   const binding = ctx?.props?.CONNECTORS;
@@ -333,7 +544,7 @@ async function interviewListDrive(settings, findId) {
         id: file.id, name, mimeType, size: Number(file.size) || null,
         createdAt: file.created_time ?? file.createdTime ?? null,
         modifiedAt: file.modified_time ?? file.modifiedTime ?? null,
-        webViewLink: `https://drive.google.com/file/d/${file.id}/view`,
+        webViewLink: interviewDriveFileUrl(file.id),
       };
       if (findId === recording.id) return recording;
       if (!findId) files.set(recording.id, recording);
@@ -373,24 +584,28 @@ async function interviewReadDriveAudio(settings, recording) {
   }
 }
 
-async function interviewRecordings(settings, analysisAvailable) {
+async function interviewRecordings(settings, analysisAvailable, db, owner) {
   const driveConfigured = Boolean(settings.folderUrl && settings.binding && settings.connector && settings.listAction);
   const value = {
     folderUrl: settings.folderUrl, recordings: [], driveAvailable: false,
-    analysisAvailable, canAnalyzeAudio: false, canUploadAudio: analysisAvailable, audioMaxBytes: interviewAudioLimit,
+    analysisAvailable, canAnalyzeAudio: false, canRequestDrive: true, canUploadAudio: analysisAvailable, audioMaxBytes: interviewAudioLimit,
+    recordingsSource: null, cachedAt: null,
   };
-  if (!driveConfigured) return interviewJson({...value, driveError: '이관사에서 Drive 파일 목록을 불러오는 연결이 준비되지 않았습니다.'});
-  try {
-    value.recordings = await interviewListDrive(settings);
-    value.driveAvailable = true;
-    value.canAnalyzeAudio = Boolean(analysisAvailable && settings.fetchAction);
-    return interviewJson(value);
-  } catch (error) {
-    return interviewJson({...value,
-      driveError: error.interviewStatus ? error.message : 'Google Drive 목록을 가져오지 못했습니다.',
-      ...(error.interviewStatus === 424 ? {signInUrl: interviewSignInUrl} : {}),
-    });
+  if (driveConfigured) {
+    try {
+      const recordings = await interviewListDrive(settings);
+      return interviewJson({...value, recordings, driveAvailable: true, recordingsSource: 'live',
+        canAnalyzeAudio: Boolean(analysisAvailable && settings.fetchAction)});
+    } catch (error) {
+      value.driveError = error.interviewStatus ? error.message : 'Google Drive 목록을 가져오지 못했습니다.';
+      if (error.interviewStatus === 424) value.signInUrl = interviewSignInUrl;
+    }
   }
+  const catalog = await db.prepare('SELECT fetched_at,recordings FROM interview_feedback_drive_catalog WHERE owner=?').bind(owner).first();
+  if (catalog) return interviewJson({...value, recordingsSource: 'cache', driveAvailable: true,
+    cachedAt: new Date(catalog.fetched_at).toISOString(), recordings: JSON.parse(catalog.recordings)});
+  value.driveError ??= 'Drive 녹음 목록을 확인하는 중입니다. 녹음 파일 링크를 직접 입력할 수 있습니다.';
+  return interviewJson(value);
 }
 
 async function interviewReadUpload(request) {
@@ -579,7 +794,7 @@ async function handleInterviewFeedback(request, env, ctx, url) {
     const importToken = env.INTERVIEW_FEEDBACK_IMPORT_TOKEN;
     const configured = Boolean(ownerEmail && typeof password === 'string' && password.length >= 4 && password.length <= 128);
     const db = env.DB;
-    if (action === '/import' || action === '/import-transcript') {
+    if (action === '/import' || action === '/import-transcript' || action === '/drive-work') {
       if (request.method !== 'POST') return interviewJson({error: '지원하지 않는 요청입니다.'}, 405, {Allow: 'POST'});
       const credential = request.headers.get('Authorization')?.match(/^Bearer ([\w-]{32,256})$/i)?.[1];
       if (request.headers.has('Origin') || !configured || !db || typeof importToken !== 'string' || importToken.length < 32
@@ -588,6 +803,7 @@ async function handleInterviewFeedback(request, env, ctx, url) {
       }
       await interviewPrepareDb(db);
       const owner = await interviewHash(ownerEmail);
+      if (action === '/drive-work') return await interviewDriveWorker(request, db, owner);
       return action === '/import-transcript'
         ? await interviewStoreTranscript(request, db, owner)
         : await interviewStorePrepared(request, db, owner, 'prepared');
@@ -619,7 +835,10 @@ async function handleInterviewFeedback(request, env, ctx, url) {
     }
     if (!record) return interviewJson({error: '비밀번호를 입력해 면접 피드백을 열어 주세요.'}, 401);
     const settings = interviewDriveSettings(env, ctx);
-    if (action === '/recordings' && request.method === 'GET') return await interviewRecordings(settings, Boolean(env.OPENAI_API_KEY));
+    if (action === '/recordings' && request.method === 'GET') return await interviewRecordings(settings, Boolean(env.OPENAI_API_KEY), db, owner);
+    if (action === '/drive-requests') {
+      return request.method === 'GET' ? await interviewListDriveRequests(db, owner) : await interviewQueueDriveRequest(request, db, owner);
+    }
     if (action === '/reports' && request.method === 'GET') return await interviewGetReports(db, owner);
     if (action === '/reports' && request.method === 'POST') return await interviewStorePrepared(request, db, owner, 'manual');
     if (action === '/analyze' && request.method === 'POST') return await interviewAnalyze(request, env, owner, settings);

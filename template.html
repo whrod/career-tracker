@@ -32,6 +32,8 @@ textarea{font:inherit;width:100%;min-height:100px;border:1px solid #bacbdf;borde
 #interview-feedback .feedback-forms form + form{border-top:1px solid #e5ebf3;margin-top:20px;padding-top:14px}
 #interview-feedback .feedback-forms form:first-of-type{margin-top:12px}
 #interview-feedback .feedback-copy{border-top:1px solid #e5ebf3;margin-top:20px;padding-top:14px}
+#interview-feedback .feedback-request-title{display:flex;align-items:center;flex-wrap:wrap;gap:6px 10px;overflow-wrap:anywhere}
+#interview-feedback .feedback-request-failed{background:#f4e3e6;color:#98283b}
 @media print{#interview-feedback[role=tabpanel]{display:none!important}}
 </style></head><body><header><div class="head"><div><div class="eyebrow">CAREER DESK</div><h1>이직 관리</h1><p>지원한 회사, 다음 할 일, 새 기회를 한곳에서 확인합니다.</p><div class="docshortcuts" aria-label="공개 제출 서류"><a href="https://whrod.github.io/career-documents/" target="_blank" rel="noopener">서류 모음</a><a href="https://whrod.github.io/career-documents/resume/" target="_blank" rel="noopener">대표 이력서</a><a href="https://whrod.github.io/career-documents/career/" target="_blank" rel="noopener">경력기술서</a></div></div><div class="stamp" id="stamp"></div></div></header><main><section class="stats" id="stats"></section><div class="notice" id="notice"></div><nav aria-label="관리 화면"><button role="tab" aria-selected="true" data-tab="applications">지원 현황</button><button role="tab" aria-selected="false" data-tab="next">후속 관리</button><button id="interview-feedback-tab" role="tab" aria-selected="false" aria-controls="interview-feedback" data-tab="interview-feedback">면접 피드백</button><button role="tab" aria-selected="false" data-tab="candidates">지원 후보</button><button role="tab" aria-selected="false" data-tab="review">서류 점검</button><button role="tab" aria-selected="false" data-tab="todos">투두리스트</button><button role="tab" aria-selected="false" data-tab="profiles">플랫폼별 프로필</button><button role="tab" aria-selected="false" data-tab="activity">실행 기록·플랫폼</button></nav>
 <section id="applications" class="panel active"><div class="sectionhead"><h2 id="applicationtitle" tabindex="-1">진행 중인 지원</h2><button class="btn" id="csv">지원 목록 CSV 저장</button></div><details id="manual-application-panel" class="card"><summary>지원 기록 직접 추가</summary>
@@ -77,12 +79,19 @@ textarea{font:inherit;width:100%;min-height:100px;border:1px solid #bacbdf;borde
     <ul id="feedback-recordings" class="feedback-list"></ul>
    </section>
    <section class="card feedback-forms" aria-labelledby="feedback-input-heading">
-    <h3 id="feedback-input-heading">파일 또는 전사문으로 분석</h3>
-    <p class="muted" id="feedback-analysis-status" hidden></p>
+    <h3 id="feedback-input-heading">면접 분석 요청</h3>
     <label for="feedback-report-title">면접 제목 (선택)</label>
     <input id="feedback-report-title" type="text" maxlength="160" placeholder="예: PM 1차 면접">
+    <form id="feedback-drive-request-form">
+     <label for="feedback-drive-recording-url">Google Drive 녹음 파일 링크</label>
+     <input id="feedback-drive-recording-url" type="url" maxlength="2048" placeholder="https://drive.google.com/file/d/…" aria-describedby="feedback-drive-request-hint" required>
+     <p class="muted" id="feedback-drive-request-hint">녹음 파일의 공유 링크를 붙여넣으세요. 접수된 요청은 PC에서 실행되는 자동 작업이 순서대로 분석합니다.</p>
+     <button class="btn btn-primary" type="submit">Drive 녹음 분석 요청</button>
+     <p id="feedback-drive-submit-status" role="status" aria-live="polite" hidden></p>
+    </form>
     <form id="feedback-upload-form">
-     <label for="feedback-audio">녹음 파일</label>
+     <label for="feedback-audio">내 기기의 녹음 파일</label>
+     <p class="muted" id="feedback-analysis-status" hidden></p>
      <input type="file" id="feedback-audio" accept="audio/*,video/mp4,.mp3,.m4a,.mp4,.aac,.wav,.webm,.mpga,.mpeg" aria-describedby="feedback-upload-hint" required>
      <p class="muted" id="feedback-upload-hint">Drive에서 내려받은 녹음 파일을 선택하세요.</p>
      <audio id="feedback-upload-player" controls preload="metadata" hidden></audio>
@@ -103,6 +112,14 @@ textarea{font:inherit;width:100%;min-height:100px;border:1px solid #bacbdf;borde
     </div>
    </section>
   </div>
+  <section class="card" aria-labelledby="feedback-drive-requests-heading">
+   <div class="sectionhead">
+    <h3 id="feedback-drive-requests-heading">Drive 분석 요청 내역</h3>
+    <button class="btn" id="feedback-refresh-drive-requests" type="button">요청 내역 새로고침</button>
+   </div>
+   <p id="feedback-drive-requests-status" class="muted" role="status" aria-live="polite" hidden></p>
+   <ul id="feedback-drive-requests" class="feedback-list"></ul>
+  </section>
   <section aria-labelledby="feedback-reports-heading">
    <div class="sectionhead">
     <h3 id="feedback-reports-heading">저장된 피드백</h3>

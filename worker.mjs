@@ -67,6 +67,7 @@ export function createWorker(html, seed) {
   const visitorId=req.headers.get('oai-authenticated-user-id');
   const skippedKey=visitorId?'skippedCandidates:'+visitorId:null;
   const interviewKey=visitorId?'interviewSchedules:'+visitorId:null;
+  const candidateReviewKey=visitorId?'candidateReviews:'+visitorId:null;
   if(!u.pathname.startsWith('/api/')) return new Response(html,{headers:{'Content-Type':'text/html;charset=utf-8','Cache-Control':'no-store'}});
   try {
    if(req.method==='GET'&&u.pathname==='/api/state'){
@@ -90,7 +91,7 @@ export function createWorker(html, seed) {
     const skippedCandidates=Object.fromEntries(Object.entries(records[skippedKey]||{}).filter(([id,{candidate}])=>
      !closedIds.has(id)&&!applied(candidate)));
     const interviewSchedules=interviewKey?records[interviewKey]||{}:{};
-    return json({data,reviews:records.reviews||{},links:records.links||{},requests:records.requests||{},todos:records.todos||seedTodos,applicationStatuses,listOrders:records.listOrders||{},profileProgress:records.profileProgress||{},skippedCandidates,closedCandidates,pendingCandidates,canManageSkipped:!!visitorId,interviewSchedules,canManageInterviews:!!interviewKey});
+    return json({data,reviews:records.reviews||{},links:records.links||{},requests:records.requests||{},todos:records.todos||seedTodos,applicationStatuses,listOrders:records.listOrders||{},profileProgress:records.profileProgress||{},skippedCandidates,closedCandidates,pendingCandidates,candidateReviews:candidateReviewKey?records[candidateReviewKey]||{}:{},canManageSkipped:!!visitorId,interviewSchedules,canManageInterviews:!!interviewKey});
    }
    if(req.method!=='PUT')return json({error:'허용되지 않은 요청'},405);
    if(req.headers.get('Origin')&&req.headers.get('Origin')!==u.origin)return json({error:'다른 출처의 요청'},403);
@@ -150,6 +151,19 @@ export function createWorker(html, seed) {
     await saveApplication(env.DB,id,application);
     return json({ok:true,id:application.id});
    }
+   const candidateReviewMatch=u.pathname.match(/^\/api\/candidate-reviews\/([\w-]{1,100})$/);
+   if(candidateReviewMatch){
+    if(!candidateReviewKey)return json({error:'ChatGPT 로그인 후 검토 상태를 저장할 수 있습니다.'},401);
+    if(!['미검토','검토 중','지원 예정'].includes(body.status)||typeof body.note!=='string'||body.note.length>5000)return json({error:'검토 상태와 메모를 확인해 주세요.'},400);
+    const rows=await env.DB.prepare("SELECT key,value FROM career_records WHERE key IN ('snapshot',?)").bind(skippedKey).all();
+    const records=Object.fromEntries(rows.results.map(row=>[row.key,JSON.parse(row.value)]));
+    const data=records.snapshot||seed,id=candidateReviewMatch[1];
+    const candidate=[...data.candidates,...(data.candidateVerificationPending||[])].find(item=>item.id===id)||records[skippedKey]?.[id]?.candidate;
+    if(!candidate)return json({error:'등록된 지원 후보가 아닙니다.'},404);
+    const value=JSON.stringify({status:body.status,note:body.note.trim(),updatedAt:new Date().toISOString()}),path='$."'+id+'"';
+    await env.DB.prepare("INSERT INTO career_records(key,value) VALUES(?,json_object(?,json(?))) ON CONFLICT(key) DO UPDATE SET value=json_set(career_records.value,?,json(?))").bind(candidateReviewKey,id,value,path,value).run();
+    return json({ok:true});
+   }
    const skipMatch=u.pathname.match(/^\/api\/skipped-candidates\/([\w-]{1,100})$/);
    if(skipMatch){
     if(!skippedKey)return json({error:'ChatGPT 로그인 후 저장할 수 있습니다.'},401);
@@ -163,7 +177,7 @@ export function createWorker(html, seed) {
     const rows=await env.DB.prepare("SELECT key,value FROM career_records WHERE key IN ('snapshot',?,'candidateApplications')").bind(skippedKey).all();
     const records=Object.fromEntries(rows.results.map(row=>[row.key,JSON.parse(row.value)]));
     const data=records.snapshot||seed;
-    const candidate=data.candidates.find(item=>item.id===id)||records[skippedKey]?.[id]?.candidate;
+    const candidate=[...data.candidates,...(data.candidateVerificationPending||[])].find(item=>item.id===id)||records[skippedKey]?.[id]?.candidate;
     if(!candidate||applicationsWithRecordedCandidates(data,records.candidateApplications||{}).some(application=>application.id==='candidate-'+id||samePosting(candidate,application)))return json({error:'등록된 지원 후보가 아닙니다.'},404);
     const value=JSON.stringify({candidate,note:body.note.trim(),updatedAt:new Date().toISOString()});
     await env.DB.prepare("INSERT INTO career_records(key,value) VALUES(?,json_object(?,json(?))) ON CONFLICT(key) DO UPDATE SET value=json_set(career_records.value,?,json(?))").bind(skippedKey,id,value,path,value).run();
@@ -196,9 +210,9 @@ export function createWorker(html, seed) {
     const recorded=records.candidateApplications||{};
     if(Object.hasOwn(recorded,candidateId))return json({ok:true});
     const data=records.snapshot||seed;
-    const candidate=data.candidates.find(a=>String(a.id)===candidateId);
+    const candidate=[...data.candidates,...(data.candidateVerificationPending||[])].find(a=>String(a.id)===candidateId);
     if(!candidate)return json({error:'등록된 지원 후보가 아닙니다.'},404);
-    if(deadlineClosure(candidate,Date.now()))return json({error:'접수 기한이 지난 공고입니다.'},409);
+    // This records an application the user already submitted; it never submits one.
     if(applicationsWithRecordedCandidates(data,recorded).some(a=>samePosting(a,candidate)))return json({ok:true});
     await saveApplication(env.DB,candidateId,applicationRecord(candidateId,candidate,'직접 지원 완료 체크'));
     return json({ok:true});
